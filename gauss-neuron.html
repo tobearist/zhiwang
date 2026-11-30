@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>高斯椭球 · 神经元（真 3D）</title>
+<style>
+html,body{margin:0;height:100%;background:#04060c;overflow:hidden;
+  font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab;}
+canvas:active{cursor:grabbing;}
+h1{position:fixed;left:24px;top:22px;margin:0;color:#cfdcf0;font-size:15px;font-weight:500;letter-spacing:.05em;pointer-events:none;}
+p.sub{position:fixed;left:24px;top:46px;margin:0;color:#66758a;font-size:12px;font-weight:400;line-height:1.7;pointer-events:none;}
+p.sub b{color:#8fa4bd;font-weight:400;}
+#hud{position:fixed;left:24px;bottom:20px;color:#6b7a8f;font-size:12px;line-height:1.8;pointer-events:none;font-variant-numeric:tabular-nums;}
+#hud b{color:#b6c6de;font-weight:500;}
+#tip{position:fixed;right:24px;bottom:20px;color:#556377;font-size:12px;pointer-events:none;}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<h1>高斯椭球 · 神经元</h1>
+<p class="sub">每一枚是一个可拉长的椭球，不是线也不是点<br>
+半径按 <b>Rall 分叉定律</b> r<sup>1.5</sup>=Σr<sub>i</sub><sup>1.5</sup> 递减，所以越分越细是算出来的</p>
+<div id="hud"><b id="hN">0</b> 枚高斯　<b id="hF">0</b> fps　yaw <b id="hY">0</b>°　pitch <b id="hP">0</b>°　zoom <b id="hZ">1.00</b>×</div>
+<div id="tip">拖拽旋转 · 滚轮缩放 · 双击复位</div>
+<script>
+(() => {
+'use strict';
+
+const cv  = document.getElementById('cv');
+const ctx = cv.getContext('2d', { alpha:false });
+let W = 0, H = 0, DPR = 1;
+
+function resize(){
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width  = Math.round(W * DPR);
+  cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+addEventListener('resize', resize);
+
+/* ───────────── 高斯贴图：exp(-4.2t²) 衰减，边缘彻底透明 ───────────── */
+function sprite(rgb){
+  const N = 128, c = document.createElement('canvas');
+  c.width = c.height = N;
+  const g = c.getContext('2d');
+  const R = N / 2;
+  const gr = g.createRadialGradient(R, R, 0, R, R, R);
+  for (let i = 0; i <= 16; i++){
+    const t = i / 16;
+    const a = Math.exp(-4.2 * t * t) * Math.pow(1 - t, 0.45);
+    gr.addColorStop(t, `rgba(${rgb},${a.toFixed(4)})`);
+  }
+  g.fillStyle = gr;
+  g.fillRect(0, 0, N, N);
+  return c;
+}
+const SP = {
+  core: sprite('228,242,255'),
+  body: sprite('148,224,255'),
+  deep: sprite('136,120,224'),
+  axon: sprite('110,250,220')
+};
+
+/* ───────────── 小工具 ───────────── */
+const rnd32 = a => function(){
+  a |= 0; a = a + 0x6D2B79F5 | 0;
+  let t = Math.imul(a ^ a >>> 15, 1 | a);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+const vadd  = (a,b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const vmul  = (a,k) => [a[0]*k, a[1]*k, a[2]*k];
+const vcross= (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const vnorm = a => { const l = Math.hypot(a[0],a[1],a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+
+function randUnit(rng){
+  const u = rng()*2 - 1, th = rng()*Math.PI*2, s = Math.sqrt(1 - u*u);
+  return [s*Math.cos(th), s*Math.sin(th), u];
+}
+/* 把方向 d 偏开 ang 弧度，方位随机 */
+function deflect(d, rng, ang){
+  const a  = Math.abs(d[2]) < 0.9 ? [0,0,1] : [1,0,0];
+  const t1 = vnorm(vcross(d, a));
+  const t2 = vcross(d, t1);
+  const ph = rng() * Math.PI * 2;
+  const ex = t1[0]*Math.cos(ph) + t2[0]*Math.sin(ph);
+  const ey = t1[1]*Math.cos(ph) + t2[1]*Math.sin(ph);
+  const ez = t1[2]*Math.cos(ph) + t2[2]*Math.sin(ph);
+  return vnorm(vadd(vmul(d, Math.cos(ang)), [ex*Math.sin(ang), ey*Math.sin(ang), ez*Math.sin(ang)]));
+}
+
+/* ───────────── 生长：树突 ─────────────
+   每段记录两个端点与两端半径。半径按 Rall 定律分配：
+   母枝 r，分 k 个孩子时 r_child = r / k^(2/3)，即 r^1.5 = Σ r_i^1.5。
+   这条定律让"越分越细"不是随手调的，是管腔截面积守恒推出来的。 */
+const segs  = [];
+const tips  = [];
+const blobs = [];        // 胞体 / 突触扣结这类各向同性团
+
+function grow(p, dir, len, r, depth, rng, tone){
+  if (depth <= 0 || r < 0.30) return;
+  let cur = p.slice();
+  let d   = vnorm(dir);
+  const nS = 3, step = len / nS;
+
+  for (let i = 0; i < nS; i++){
+    d = vnorm(vadd(d, vmul(randUnit(rng), 0.19)));
+    const nx = vadd(cur, vmul(d, step));
+    const r2 = r * (1 - 0.18 * (i + 1) / nS);
+    segs.push({ ax:cur[0], ay:cur[1], az:cur[2],
+                bx:nx[0],  by:nx[1],  bz:nx[2],
+                ra:r, rb:r2, tone });
+    cur = nx;
+  }
+  if (depth === 1){ tips.push(cur); return; }
+
+  const k  = rng() < 0.26 ? 3 : 2;
+  const r1 = r / Math.pow(k, 2/3);
+  for (let i = 0; i < k; i++){
+    const nd = deflect(d, rng, 0.48 + rng() * 0.40);
+    grow(cur, nd, len * (0.62 + rng() * 0.13), r1, depth - 1, rng, tone);
+  }
+}
+
+function buildNeuron(origin, seed, tone, depth, size){
+  const rng = rnd32(seed);
+  const o = origin;
+
+  blobs.push({ x:o[0], y:o[1], z:o[2], r: 9.5 * size, tone:'core', a:0.55 });
+  blobs.push({ x:o[0], y:o[1], z:o[2], r: 4.6 * size, tone:'core', a:0.95 });
+  blobs.push({ x:o[0], y:o[1], z:o[2], r: 22  * size, tone:'deep', a:0.13 });
+
+  /* 顶树突：向上一根主干，最粗最长的那个 */
+  grow(o, [0, -1, 0.12], 96 * size, 3.4 * size, depth, rng, tone);
+  /* 基树突：向下的扇形 */
+  const nb = 5;
+  for (let i = 0; i < nb; i++){
+    const a = -Math.PI * 0.5 + (i - (nb-1)/2) * 0.46 + (rng() - 0.5) * 0.28;
+    const dir = [Math.cos(a), Math.sin(a) * 0.72 + 0.45, (rng() - 0.5) * 0.7];
+    grow(o, dir, (58 + rng() * 30) * size, 2.7 * size, depth - 1, rng, tone);
+  }
+  return o;
+}
+
+function build(){
+  segs.length = 0; tips.length = 0; blobs.length = 0;
+
+  const A = buildNeuron([-95, -34, 0], 20261124, 'body', 5, 1.0);
+  buildNeuron([248, 44, -108], 7719, 'deep', 4, 0.74);
+
+  /* 轴突：从胞体向下拖一条，末端分叉成终末 */
+  const rng = rnd32(4411);
+  let cur = [A[0], A[1] + 8, A[2]], d = [0.06, 1, 0.02];
+  const segN = 15;
+  for (let i = 0; i < segN; i++){
+    d = vnorm(vadd(d, vmul(randUnit(rng), 0.10)));
+    const nx = vadd(cur, vmul(d, 24));
+    const t = i / segN;
+    segs.push({ ax:cur[0], ay:cur[1], az:cur[2], bx:nx[0], by:nx[1], bz:nx[2],
+                ra: 1.7 * (1 - t * 0.5), rb: 1.7 * (1 - (t + 0.06) * 0.5), tone:'axon' });
+    cur = nx;
+  }
+  for (let i = 0; i < 5; i++){
+    grow(cur, deflect([0,1,0], rng, 0.7), 42, 0.95, 2, rng, 'axon');
+  }
+
+  /* 突触扣结：每个枝尖一小团，落点随机 */
+  for (const t of tips){
+    const r = 1.5 + rng() * 1.1;
+    blobs.push({ x:t[0], y:t[1], z:t[2], r: r * 1.5, tone:'core', a:0.8 });
+    blobs.push({ x:t[0], y:t[1], z:t[2], r: r * 4.2, tone:'deep', a:0.16 });
+  }
+}
+build();
+
+/* ───────────── 视角 ───────────── */
+let yaw = 0.38, pitch = -0.22, zoom = 0.92;
+let spin = true, dragging = false, lx = 0, ly = 0;
+
+/* 给外部（调试/截图）用的视角接口：__setView(yaw, pitch, zoom) */
+window.__setView = (y, p, z) => { yaw = y; pitch = p; zoom = z; spin = false; };
+
+cv.addEventListener('pointerdown', e => {
+  dragging = true; spin = false; lx = e.clientX; ly = e.clientY;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  yaw   += (e.clientX - lx) * 0.0072;
+  pitch += (e.clientY - ly) * 0.0072;
+  pitch = Math.max(-1.45, Math.min(1.45, pitch));
+  lx = e.clientX; ly = e.clientY;
+});
+addEventListener('pointerup', () => { dragging = false; });
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  zoom *= Math.pow(0.9988, e.deltaY);
+  zoom = Math.max(0.28, Math.min(5.5, zoom));
+}, { passive:false });
+cv.addEventListener('dblclick', () => { yaw = 0.38; pitch = -0.22; zoom = 0.92; spin = true; });
+
+/* ───────────── 渲染 ───────────── */
+const D = 1500;          // 焦距（世界单位）
+const elN = document.getElementById('hN');
+const elF = document.getElementById('hF');
+const elY = document.getElementById('hY');
+const elP = document.getElementById('hP');
+const elZ = document.getElementById('hZ');
+
+let last = 0, fpsAcc = 0, fpsN = 0, fpsShow = 0;
+
+function frame(t){
+  const dt = Math.min(0.05, (t - last) / 1000 || 0.016);
+  last = t;
+  if (spin) yaw += dt * 0.11;
+
+  const cw = Math.cos(yaw),  sw = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const cx0 = W * 0.5, cy0 = H * 0.5;
+
+  /* 世界 → 屏幕。先绕 Y 转 yaw，再绕 X 转 pitch，最后透视 */
+  function proj(x, y, z){
+    const x1 =  x * cw + z * sw;
+    const z1 = -x * sw + z * cw;
+    const y1 =  y * cp - z1 * sp;
+    const z2 =  y * sp + z1 * cp;
+    const s  = D / (D + z2);
+    return [cx0 + x1 * s * zoom, cy0 + y1 * s * zoom, z2, s];
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#04060c';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.globalCompositeOperation = 'lighter';
+
+  /* 1 胞体与扣结：各向同性，直接画圆 */
+  for (const b of blobs){
+    const p = proj(b.x, b.y, b.z);
+    const s = p[3] * zoom;
+    const R = b.r * s;
+    if (R < 0.7) continue;
+    const a = Math.min(0.95, b.a * (0.45 + 0.55 * p[3]));
+    ctx.globalAlpha = a;
+    ctx.drawImage(SP[b.tone], p[0] - R, p[1] - R, R * 2, R * 2);
+  }
+
+  /* 2 纤维：每段沿自身走向铺椭球，长轴顺着段方向 */
+  for (const s of segs){
+    const A2 = proj(s.ax, s.ay, s.az);
+    const B2 = proj(s.bx, s.by, s.bz);
+    const dx = B2[0] - A2[0], dy = B2[1] - A2[1];
+    const segPx = Math.hypot(dx, dy);
+    if (segPx < 0.6) continue;
+    const ang = Math.atan2(dy, dx);
+    const n = 2;
+    const Lh = segPx / n * 1.05;          // 长轴半长：相邻两枚刚好接上
+
+    for (let i = 0; i < n; i++){
+      const u  = (i + 0.5) / n;
+      const px = A2[0] + dx * u;
+      const py = A2[1] + dy * u;
+      const ss = A2[3] + (B2[3] - A2[3]) * u;
+      const r  = (s.ra + (s.rb - s.ra) * u) * 2.75 * ss * zoom;
+      if (r < 0.55) continue;
+      const a = Math.min(0.90, 0.52 * (0.42 + 0.58 * ss));
+      ctx.globalAlpha = a;
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(ang);
+      ctx.drawImage(SP[s.tone], -Lh, -r, Lh * 2, r * 2);
+      ctx.restore();
+    }
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  /* HUD */
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 0.35){
+    fpsShow = Math.round(fpsN / fpsAcc);
+    fpsAcc = 0; fpsN = 0;
+    elN.textContent = (segs.length * 2 + blobs.length);
+    elF.textContent = fpsShow;
+    elY.textContent = Math.round(yaw * 57.2958);
+    elP.textContent = Math.round(pitch * 57.2958);
+    elZ.textContent = zoom.toFixed(2);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
